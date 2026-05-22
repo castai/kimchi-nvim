@@ -9,7 +9,7 @@ staying inside Neovim.
 ## Requirements
 
 - Neovim >= 0.8.0
-- [`kimchi-code`](https://kimchi.dev) installed and on `$PATH`
+- [`kimchi`](https://kimchi.dev) installed and on `$PATH`
 
 ## Installation
 
