@@ -1,8 +1,8 @@
 # kimchi.nvim
 
-Neovim integration for [kimchi-code](https://kimchi.dev) — an AI coding assistant.
+Neovim integration for [kimchi](https://kimchi.dev) — an AI coding assistant.
 
-Spawns `kimchi-code` in a native terminal split so you get the full interactive TUI
+Spawns `kimchi` in a native terminal split so you get the full interactive TUI
 (streaming responses, `/model`, `/clear`, slash commands, tool call indicators) while
 staying inside Neovim.
 
@@ -38,8 +38,8 @@ staying inside Neovim.
 
 ```lua
 require("kimchi").setup({
-  -- Path to the kimchi-code binary
-  binary_path = "kimchi-code",
+  -- Path to the kimchi binary
+  binary_path = "kimchi",
 
   -- Extra CLI arguments passed on every spawn.
   -- e.g. {"--continue"} to resume the previous session automatically.
@@ -48,7 +48,7 @@ require("kimchi").setup({
   terminal = {
     width_ratio = 0.35,    -- fraction of total columns (default: 35%)
     side        = "right", -- "right" | "left"
-    auto_close  = true,    -- close the window when kimchi-code exits
+    auto_close  = true,    -- close the window when kimchi exits
     env         = {},      -- extra environment variables, e.g. { NO_COLOR = "1" }
   },
 
@@ -96,7 +96,7 @@ The terminal opens as a vertical split on the right. It enters insert mode
 automatically so you can type straight away.
 
 Pressing `<leader>kc` again from inside the terminal hides it — the
-`kimchi-code` process keeps running in the background. Press it again to
+`kimchi` process keeps running in the background. Press it again to
 bring it back.
 
 Press `<Esc>` to leave terminal mode without hiding the window (local to the
