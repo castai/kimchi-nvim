@@ -4,7 +4,7 @@ local M = {}
 
 ---@type KimchiConfig
 M.defaults = {
-	binary_path = "kimchi-code",
+	binary_path = "kimchi",
 	binary_args = {}, -- extra CLI args, e.g. {"--continue"} to resume last session
 	log_level = "info",
 	terminal = {
