@@ -68,6 +68,7 @@ local function apply_win_opts(win)
   vim.api.nvim_set_option_value("relativenumber", false, { win = win })
   vim.api.nvim_set_option_value("signcolumn", "no", { win = win })
   vim.api.nvim_set_option_value("foldcolumn", "0", { win = win })
+  vim.api.nvim_set_option_value("wrap", true, { win = win })
 end
 
 --- Open a new vertical split of the configured width.
