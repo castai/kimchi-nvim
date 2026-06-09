@@ -1,10 +1,15 @@
----@brief kimchi.nvim — Neovim integration for kimchi-code.
+---@brief kimchi.nvim — Neovim integration for kimchi.
 --- Public API: setup().
 ---@module 'kimchi'
 local M = {}
 
 local logger = require("kimchi.logger")
 
+---@class KimchiState
+---@field config KimchiConfig|nil Resolved configuration after setup()
+---@field initialized boolean Whether setup() has been called
+
+---@type KimchiState
 M.state = {
   config = nil,
   initialized = false,
@@ -12,6 +17,7 @@ M.state = {
 
 --- Build the effective terminal config from M.state.config.
 ---@param extra_args string[]|nil Additional CLI args to append
+---@return table cfg Merged terminal config with binary_path, binary_args, and escape
 local function term_cfg(extra_args)
   local c = M.state.config
   local args = vim.deepcopy(c.binary_args or {})
@@ -23,6 +29,7 @@ local function term_cfg(extra_args)
   return vim.tbl_extend("force", c.terminal or {}, {
     binary_path = c.binary_path,
     binary_args = args,
+    escape = c.keymaps and c.keymaps.escape,
   })
 end
 
@@ -30,36 +37,36 @@ local function _create_commands()
   -- Open / focus the kimchi terminal
   vim.api.nvim_create_user_command("KimchiOpen", function()
     require("kimchi.terminal").open(term_cfg())
-  end, { desc = "Open kimchi-code terminal" })
+  end, { desc = "Open kimchi terminal" })
 
   -- Alias kept for muscle memory
   vim.api.nvim_create_user_command("KimchiStart", function()
     require("kimchi.terminal").open(term_cfg())
-  end, { desc = "Open kimchi-code terminal" })
+  end, { desc = "Open kimchi terminal" })
 
   -- Close and kill the terminal
   vim.api.nvim_create_user_command("KimchiStop", function()
     require("kimchi.terminal").close()
-  end, { desc = "Close kimchi-code terminal" })
+  end, { desc = "Close kimchi terminal" })
 
   -- Smart toggle (spawn / show / focus / hide)
   vim.api.nvim_create_user_command("KimchiToggle", function()
     require("kimchi.terminal").toggle(term_cfg())
-  end, { desc = "Toggle kimchi-code terminal" })
+  end, { desc = "Toggle kimchi terminal" })
 
   -- Continue last session (kills existing terminal first)
   vim.api.nvim_create_user_command("KimchiContinue", function()
     local terminal = require("kimchi.terminal")
     terminal.close()
     terminal.open(term_cfg({ "--continue" }))
-  end, { desc = "Continue last kimchi-code session" })
+  end, { desc = "Continue last kimchi session" })
 
   -- Start a fresh session (kills existing terminal first)
   vim.api.nvim_create_user_command("KimchiNew", function()
     local terminal = require("kimchi.terminal")
     terminal.close()
     terminal.open(term_cfg())
-  end, { desc = "Start new kimchi-code session" })
+  end, { desc = "Start new kimchi session" })
 end
 
 local function _create_context_commands()
@@ -178,7 +185,7 @@ local function _setup_keymaps(config)
 end
 
 ---Set up the plugin with user configuration.
----@param opts table|nil Optional config overrides (see kimchi.config for keys)
+---@param opts KimchiConfig|nil Optional config overrides (see kimchi.config for keys)
 ---@return table module The kimchi module
 function M.setup(opts)
   opts = opts or {}
@@ -190,9 +197,11 @@ function M.setup(opts)
   _create_context_commands()
   _setup_keymaps(M.state.config)
 
+  local augroup = vim.api.nvim_create_augroup("KimchiPlugin", { clear = true })
+
   -- Auto-enter terminal mode when the kimchi buffer is focused
   vim.api.nvim_create_autocmd("BufEnter", {
-    group = vim.api.nvim_create_augroup("KimchiTerminalInsert", { clear = true }),
+    group = augroup,
     callback = function()
       local terminal = require("kimchi.terminal")
       local buf = vim.api.nvim_get_current_buf()
@@ -201,6 +210,18 @@ function M.setup(opts)
       end
     end,
     desc = "Auto-enter insert mode when focusing the kimchi terminal",
+  })
+
+  -- Resize the terminal window when Neovim is resized
+  vim.api.nvim_create_autocmd("VimResized", {
+    group = augroup,
+    callback = function()
+      local terminal = require("kimchi.terminal")
+      if terminal.is_visible() then
+        terminal.resize(term_cfg())
+      end
+    end,
+    desc = "Resize kimchi terminal to maintain width_ratio on Neovim resize",
   })
 
   M.state.initialized = true
