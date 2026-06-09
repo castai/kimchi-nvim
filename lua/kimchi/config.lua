@@ -14,7 +14,7 @@ local M = {}
 ---@field continue_session? string|false Continue session keymap (default "<leader>kr")
 ---@field attach_file? string|false Attach file keymap (default "<leader>kf")
 ---@field attach_selection? string|false Attach selection keymap (default "<leader>ks")
----@field escape? string|false Terminal-mode escape key (default "<Esc>", false to disable)
+---@field escape? string|false Terminal-mode escape key (default false; set e.g. "<Esc>" to enable)
 
 ---@class KimchiConfig
 ---@field binary_path? string Path to the kimchi binary (default "kimchi")
@@ -40,7 +40,7 @@ M.defaults = {
 		continue_session = "<leader>kr",
 		attach_file = "<leader>kf",
 		attach_selection = "<leader>ks",
-		escape = "<Esc>", -- terminal-mode escape key (string | false to disable)
+		escape = false, -- terminal-mode escape key (string to set, false to disable)
 	},
 }
 
