@@ -2,6 +2,27 @@
 ---@module 'kimchi.config'
 local M = {}
 
+---@class KimchiTerminalConfig
+---@field width_ratio? number Fraction of total columns (0..1, default 0.35)
+---@field side? "left"|"right" Which side to open the split (default "right")
+---@field auto_close? boolean Close the window when kimchi exits (default true)
+---@field env? table<string, string> Extra environment variables passed to the process
+
+---@class KimchiKeymapsConfig
+---@field toggle? string|false Toggle terminal keymap (default "<leader>kc")
+---@field new_session? string|false New session keymap (default "<leader>kn")
+---@field continue_session? string|false Continue session keymap (default "<leader>kr")
+---@field attach_file? string|false Attach file keymap (default "<leader>kf")
+---@field attach_selection? string|false Attach selection keymap (default "<leader>ks")
+---@field escape? string|false Terminal-mode escape key (default false; set e.g. "<Esc>" to enable)
+
+---@class KimchiConfig
+---@field binary_path? string Path to the kimchi binary (default "kimchi")
+---@field binary_args? string[] Extra CLI arguments passed on every spawn
+---@field log_level? "trace"|"debug"|"info"|"warn"|"error" Log level (default "info")
+---@field terminal? KimchiTerminalConfig Terminal window settings
+---@field keymaps? KimchiKeymapsConfig Keymap configuration
+
 ---@type KimchiConfig
 M.defaults = {
 	binary_path = "kimchi",
@@ -10,7 +31,7 @@ M.defaults = {
 	terminal = {
 		width_ratio = 0.35, -- fraction of total columns
 		side = "right", -- "right" or "left"
-		auto_close = true, -- close the window when kimchi-code exits
+		auto_close = true, -- close the window when kimchi exits
 		env = {}, -- extra environment variables passed to the process
 	},
 	keymaps = {
@@ -19,6 +40,7 @@ M.defaults = {
 		continue_session = "<leader>kr",
 		attach_file = "<leader>kf",
 		attach_selection = "<leader>ks",
+		escape = false, -- terminal-mode escape key (string to set, false to disable)
 	},
 }
 
@@ -49,7 +71,7 @@ function M.validate(config)
 	end
 	if config.keymaps ~= nil then
 		assert(type(config.keymaps) == "table", "keymaps must be a table or nil")
-		for _, km in ipairs({ "toggle", "new_session", "continue_session", "attach_file", "attach_selection" }) do
+		for _, km in ipairs({ "toggle", "new_session", "continue_session", "attach_file", "attach_selection", "escape" }) do
 			if config.keymaps[km] ~= nil then
 				assert(
 					type(config.keymaps[km]) == "string" or config.keymaps[km] == false,

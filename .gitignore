@@ -1,3 +1,6 @@
+# Kimchi
+.kimchi/
+
 # Compiled Lua sources
 luac.out
 
