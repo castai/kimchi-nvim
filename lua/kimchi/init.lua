@@ -97,7 +97,7 @@ local function _create_context_commands()
     end
 
     for _, p in ipairs(paths) do
-      terminal.send("@" .. p .. " ")
+      terminal.send("@" .. p .. " ", true)
     end
 
     -- Focus terminal and enter insert mode so user can type immediately
@@ -134,7 +134,7 @@ local function _create_context_commands()
     end
 
     -- Send `@path:startline-endline ` — same @mention format as file attach
-    terminal.send("@" .. path .. ":" .. start_line .. "-" .. end_line .. " ")
+    terminal.send("@" .. path .. ":" .. start_line .. "-" .. end_line .. " ", true)
 
     -- Focus terminal and enter insert mode so user can type immediately
     terminal.focus(term_cfg())
