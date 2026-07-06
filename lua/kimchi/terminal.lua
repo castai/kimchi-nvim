@@ -64,6 +64,49 @@ local function apply_win_opts(win)
   vim.api.nvim_set_option_value("foldcolumn", "0", { win = win })
 end
 
+--- Pin the terminal window's view to the bottom (the active prompt).
+---
+--- Root cause of the "terminal jumps to the top on leave" bug: Neovim only
+--- tails (follows) terminal output while in Terminal mode with the cursor on
+--- the last line (`:help terminal`). The terminal buffer's normal-mode cursor
+--- is NOT kept in sync with the streaming terminal cursor — it stays at its
+--- creation position near line 1 (the top of the buffer). When the user leaves
+--- terminal mode (e.g. by clicking another window or pressing <Esc>), tailing
+--- stops and the window snaps to that stale normal-mode cursor, producing the
+--- reported upward jump toward the top.
+---
+--- This helper moves the normal-mode cursor to the last line (`G` also scrolls
+--- so that line is visible at the bottom), restoring the pinned-to-prompt view.
+--- It is idempotent, so it is safe to call from the TermLeave autocommand below.
+local function pin_to_bottom(winid)
+  if not winid or not vim.api.nvim_win_is_valid(winid) then
+    return
+  end
+  pcall(vim.api.nvim_win_call, winid, function()
+    vim.cmd("normal! G")
+  end)
+end
+
+--- Install a buffer-local autocommand that keeps the terminal window pinned to
+--- the bottom when the user leaves terminal mode — e.g. by clicking another
+--- window or pressing <Esc> (mapped to <C-\><C-n>). See `pin_to_bottom` for the
+--- root cause. `TermLeave` fires precisely when terminal mode is exited, which
+--- is exactly when tailing stops and the view would otherwise jump to the top,
+--- so it is the surgical signal for the bug. It is deliberately scoped to the
+--- leave-from-terminal-mode path only: it does NOT fire on a normal-mode window
+--- switch, so intentional scroll-up reading of terminal history is preserved.
+local function setup_leave_autocmds(bufnr)
+  local group = vim.api.nvim_create_augroup("KimchiTermPin", { clear = true })
+  vim.api.nvim_create_autocmd("TermLeave", {
+    group = group,
+    buffer = bufnr,
+    callback = function()
+      pin_to_bottom(state.winid)
+    end,
+    desc = "Pin kimchi terminal to the bottom when leaving terminal mode.",
+  })
+end
+
 --- Open a new vertical split of the configured width.
 --- Returns (new_winid, original_winid).
 local function open_split(cfg)
@@ -134,6 +177,9 @@ local function spawn(cfg)
   vim.keymap.set("t", "<Esc>", "<C-\\><C-n>", { buffer = state.bufnr, silent = true })
 
   apply_win_opts(new_win)
+  -- Keep the terminal pinned to the bottom (active prompt) when the user
+  -- leaves terminal mode, e.g. by clicking another window. See pin_to_bottom.
+  setup_leave_autocmds(state.bufnr)
   vim.cmd("startinsert")
   return true
 end
@@ -218,9 +264,23 @@ end
 --- Send raw text to the terminal's stdin (e.g. `@/path/to/file `).
 --- Does nothing if no process is running.
 ---@param text string
-function M.send(text)
+--- Send text to the kimchi terminal's PTY.
+---
+--- @param text string The payload to send.
+--- @param paste? boolean When true, wrap `text` in bracketed-paste escape
+---   sequences (ESC[200~ … ESC[201~) so the kimchi CLI treats it as pasted/
+---   literal text rather than interactive keystrokes. This bypasses the CLI's
+---   @-mention file-completion popup, which fires whenever `@` is received as
+---   interactive input (confirmed: the CLI honors bracketed paste, so a pasted
+---   `@` does NOT open the popup). Default `nil`/`false` = today's behavior
+---   (raw chansend), which is backward compatible with existing callers.
+function M.send(text, paste)
   if state.jobid and state.jobid > 0 then
-    vim.fn.chansend(state.jobid, text)
+    local payload = text
+    if paste then
+      payload = "\27[200~" .. text .. "\27[201~"
+    end
+    vim.fn.chansend(state.jobid, payload)
   end
 end
 
