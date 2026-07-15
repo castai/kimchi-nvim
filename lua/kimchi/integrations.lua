@@ -18,7 +18,9 @@ function M.get_files_from_explorer()
   elseif ft == "netrw" then
     return M._get_netrw_files()
   else
-    return nil, "Not in a supported file explorer (filetype: " .. ft .. ")"
+    local err = "Not in a supported file explorer (filetype: " .. ft .. ")"
+    logger.debug("integrations", err)
+    return nil, err
   end
 end
 
@@ -107,14 +109,14 @@ function M._get_oil_files()
     end
     for line = start_line, end_line do
       local entry_ok, entry = pcall(oil.get_entry_on_line, bufnr, line)
-      if entry_ok and entry and entry.name and entry.name ~= ".." and entry.name ~= "." then
+      if entry_ok and entry and entry.type == "file" and entry.name and entry.name ~= ".." and entry.name ~= "." then
         local full_path = current_dir .. entry.name
         table.insert(files, full_path)
       end
     end
   else
     local entry_ok, entry = pcall(oil.get_cursor_entry)
-    if entry_ok and entry and entry.name and entry.name ~= ".." and entry.name ~= "." then
+    if entry_ok and entry and entry.type == "file" and entry.name and entry.name ~= ".." and entry.name ~= "." then
       local full_path = current_dir .. entry.name
       table.insert(files, full_path)
     end

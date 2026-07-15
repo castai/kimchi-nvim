@@ -10,6 +10,12 @@ M.levels = {
   TRACE = 5,
 }
 
+-- Reverse lookup: numeric level → name string (built once at module load)
+local level_names = {}
+for name, val in pairs(M.levels) do
+  level_names[val] = name
+end
+
 local level_values = {
   error = M.levels.ERROR,
   warn = M.levels.WARN,
@@ -47,15 +53,7 @@ local function log(level, component, message_parts)
   if component then
     prefix = prefix .. " [" .. component .. "]"
   end
-
-  local level_name = "UNKNOWN"
-  for name, val in pairs(M.levels) do
-    if val == level then
-      level_name = name
-      break
-    end
-  end
-  prefix = prefix .. " [" .. level_name .. "]"
+  prefix = prefix .. " [" .. (level_names[level] or "UNKNOWN") .. "]"
 
   local message = ""
   for i, part in ipairs(message_parts) do
@@ -69,15 +67,21 @@ local function log(level, component, message_parts)
     end
   end
 
-  vim.schedule(function()
-    if level == M.levels.ERROR then
-      vim.notify(prefix .. " " .. message, vim.log.levels.ERROR, { title = "Kimchi Error" })
-    elseif level == M.levels.WARN then
-      vim.notify(prefix .. " " .. message, vim.log.levels.WARN, { title = "Kimchi Warning" })
-    else
-      vim.api.nvim_echo({ { prefix .. " " .. message, "Normal" } }, true, {})
-    end
-  end)
+  local full = prefix .. " " .. message
+
+  if level == M.levels.ERROR then
+    -- Synchronous: errors must be visible immediately, even during teardown
+    vim.notify(full, vim.log.levels.ERROR, { title = "Kimchi Error" })
+  elseif level == M.levels.WARN then
+    -- Synchronous: warnings should not be reordered relative to surrounding code
+    vim.notify(full, vim.log.levels.WARN, { title = "Kimchi Warning" })
+  else
+    -- INFO/DEBUG/TRACE deferred: these may fire from fast-event contexts
+    -- (e.g. TermClose callbacks) where direct nvim_echo is not allowed.
+    vim.schedule(function()
+      vim.api.nvim_echo({ { full, "Normal" } }, true, {})
+    end)
+  end
 end
 
 ---Error level logging
