@@ -23,7 +23,9 @@ function M.check()
   end
 
   -- 2. Binary on PATH
-  local config = require("kimchi").state.config
+  -- Use M.get_config() (a public accessor) rather than reaching into
+  -- require("kimchi").state directly, which couples health.lua to internal state.
+  local config = require("kimchi").get_config()
   local binary = (config and config.binary_path) or "kimchi"
 
   if vim.fn.executable(binary) == 1 then
@@ -36,16 +38,33 @@ function M.check()
     return
   end
 
-  -- 3. Binary version
-  local result = vim.fn.system({ binary, "--version" })
-  local exit_code = vim.v.shell_error
+  -- 3. Binary version — use vim.system() if available (Neovim 0.10+) so the
+  -- call is non-blocking and can be bounded by a timeout; fall back to the
+  -- synchronous vim.fn.system() on older versions.
+  local version_ok = false
+  local version_str = nil
 
-  if exit_code == 0 and result and result ~= "" then
-    local version = vim.trim(result)
-    ok(string.format("Version: %s", version))
+  if vim.system then
+    -- vim.system is available: run with a 5-second timeout and wait for result.
+    local result = vim.system({ binary, "--version" }, { timeout = 5000 }):wait()
+    if result.code == 0 and result.stdout and result.stdout ~= "" then
+      version_ok = true
+      version_str = vim.trim(result.stdout)
+    end
+  else
+    -- Fallback for Neovim < 0.10
+    local out = vim.fn.system({ binary, "--version" })
+    if vim.v.shell_error == 0 and out and out ~= "" then
+      version_ok = true
+      version_str = vim.trim(out)
+    end
+  end
+
+  if version_ok and version_str then
+    ok(string.format("Version: %s", version_str))
   else
     warn("Could not determine kimchi version", {
-      string.format("'%s --version' exited with code %d", binary, exit_code),
+      string.format("'%s --version' did not return a version string", binary),
     })
   end
 

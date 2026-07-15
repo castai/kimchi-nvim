@@ -17,49 +17,65 @@ local state = {
 -- Internal helpers
 -- =============================================================================
 
-local augroup = vim.api.nvim_create_augroup("KimchiTerminal", { clear = true })
+-- Augroup handle: created lazily in spawn(), cleared in cleanup().
+-- Not created at module load so that reloading the module does not wipe
+-- autocmds that belong to a live terminal session.
+local augroup = nil
+
+local function ensure_augroup()
+  if not augroup then
+    augroup = vim.api.nvim_create_augroup("KimchiTerminal", { clear = true })
+  end
+  return augroup
+end
 
 local function cleanup()
   state.bufnr = nil
   state.winid = nil
   state.jobid = nil
   state.spawning = false
-  -- Clear autocmds; they reference the old buffer/window
-  pcall(vim.api.nvim_clear_autocmds, { group = augroup })
+  -- Clear the per-session autocmds (WinClosed, TermClose)
+  if augroup then
+    pcall(vim.api.nvim_clear_autocmds, { group = augroup })
+  end
+  -- Clear the TermLeave pin group created in setup_leave_autocmds()
+  pcall(vim.api.nvim_del_augroup_by_name, "KimchiTermPin")
 end
 
---- True if the terminal process is running (buffer alive), regardless of visibility.
-local function is_valid()
+--- Scan windows once and return (valid, visible).
+--- - valid:   the terminal buffer is alive (process may still run even when hidden)
+--- - visible: the buffer is currently shown in at least one window
+--- Also keeps state.winid in sync as a side-effect.
+local function get_terminal_state()
   if not state.bufnr or not vim.api.nvim_buf_is_valid(state.bufnr) then
     cleanup()
-    return false
+    return false, false
   end
-  -- Recover lost window reference
-  if not state.winid or not vim.api.nvim_win_is_valid(state.winid) then
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-      if vim.api.nvim_win_get_buf(win) == state.bufnr then
-        state.winid = win
-        return true
-      end
+  -- Single window-list pass: check winid first (fast path), then scan all.
+  if state.winid and vim.api.nvim_win_is_valid(state.winid)
+      and vim.api.nvim_win_get_buf(state.winid) == state.bufnr then
+    return true, true
+  end
+  -- winid stale or nil — scan all windows
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_buf(win) == state.bufnr then
+      state.winid = win
+      return true, true
     end
-    state.winid = nil -- hidden but buffer (and job) still alive
   end
-  return true
+  state.winid = nil -- buffer alive but hidden
+  return true, false
 end
 
---- True if the terminal buffer is currently shown in a window.
+--- Convenience wrappers used by callers that only need one bit.
+local function is_valid()
+  local valid, _ = get_terminal_state()
+  return valid
+end
+
 local function is_visible()
-  if not state.bufnr or not vim.api.nvim_buf_is_valid(state.bufnr) then
-    return false
-  end
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == state.bufnr then
-      state.winid = win
-      return true
-    end
-  end
-  state.winid = nil
-  return false
+  local _, visible = get_terminal_state()
+  return visible
 end
 
 --- Apply cosmetic window options (no line numbers, no gutter).
@@ -73,44 +89,52 @@ end
 
 --- Pin the terminal window's view to the bottom (the active prompt).
 ---
---- Root cause of the "terminal jumps to the top on leave" bug: Neovim only
---- tails (follows) terminal output while in Terminal mode with the cursor on
---- the last line (`:help terminal`). The terminal buffer's normal-mode cursor
---- is NOT kept in sync with the streaming terminal cursor — it stays at its
---- creation position near line 1 (the top of the buffer). When the user leaves
---- terminal mode (e.g. by clicking another window or pressing <Esc>), tailing
---- stops and the window snaps to that stale normal-mode cursor, producing the
---- reported upward jump toward the top.
+--- Root cause of the "terminal jumps to top" bug: Neovim only tails terminal
+--- output while in Terminal mode with the cursor on the last line (:help
+--- terminal). The normal-mode cursor is NOT kept in sync with the streaming
+--- PTY cursor, so it stays near line 1 (creation position). On TermLeave the
+--- window snaps to that stale cursor, jumping to the top.
 ---
---- This helper moves the normal-mode cursor to the last line (`G` also scrolls
---- so that line is visible at the bottom), restoring the pinned-to-prompt view.
---- It is idempotent, so it is safe to call from the TermLeave autocommand below.
+--- Fix: move the normal-mode cursor to the last buffer line via
+--- nvim_win_set_cursor. This is a direct API call — no :normal!, no cmdline,
+--- no keymap side-effects, no mode transitions. Safe to call from autocmds.
 local function pin_to_bottom(winid)
   if not winid or not vim.api.nvim_win_is_valid(winid) then
     return
   end
-  pcall(vim.api.nvim_win_call, winid, function()
-    vim.cmd("normal! G")
-  end)
+  -- bufnr comes from state; guard in case it is nil during teardown
+  local bufnr = state.bufnr
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  -- nvim_win_set_cursor is 1-indexed; col 0 puts cursor at start of line
+  pcall(vim.api.nvim_win_set_cursor, winid, { line_count, 0 })
 end
 
---- Install a buffer-local autocommand that keeps the terminal window pinned to
---- the bottom when the user leaves terminal mode — e.g. by clicking another
---- window or pressing <Esc> (mapped to <C-\><C-n>). See `pin_to_bottom` for the
---- root cause. `TermLeave` fires precisely when terminal mode is exited, which
---- is exactly when tailing stops and the view would otherwise jump to the top,
---- so it is the surgical signal for the bug. It is deliberately scoped to the
---- leave-from-terminal-mode path only: it does NOT fire on a normal-mode window
---- switch, so intentional scroll-up reading of terminal history is preserved.
+--- Install buffer-local autocmds that keep the terminal window pinned to the
+--- bottom during mode transitions:
+---
+---   TermLeave: fires when the user exits terminal mode (clicks another window,
+---              presses <Esc>/<C-\><C-n>). At this point tailing stops and
+---              Neovim would jump to the stale normal-mode cursor. We move it
+---              to the last line first, so the jump lands at the prompt.
+---
+---   TermEnter: fires when re-entering terminal mode (pressing i/a in the
+---              terminal window's normal mode). The normal-mode cursor may have
+---              been left somewhere in history from a scroll; we move it back
+---              to the last line before tailing resumes so the view starts
+---              correctly at the prompt rather than mid-scroll.
 local function setup_leave_autocmds(bufnr)
   local group = vim.api.nvim_create_augroup("KimchiTermPin", { clear = true })
-  vim.api.nvim_create_autocmd("TermLeave", {
+  local function pin()
+    pin_to_bottom(state.winid)
+  end
+  vim.api.nvim_create_autocmd({ "TermLeave", "TermEnter" }, {
     group = group,
     buffer = bufnr,
-    callback = function()
-      pin_to_bottom(state.winid)
-    end,
-    desc = "Pin kimchi terminal to the bottom when leaving terminal mode.",
+    callback = pin,
+    desc = "Pin kimchi terminal cursor to last line on mode transition.",
   })
 end
 
@@ -150,6 +174,12 @@ local function spawn(cfg)
 
   local new_win, original_win = open_split(cfg)
 
+  -- Apply window cosmetics BEFORE termopen so the PTY is sized against the
+  -- actual display width (no signcolumn / foldcolumn columns). If these options
+  -- are applied after termopen, the PTY receives fewer columns than Neovim
+  -- later renders, causing output to wrap short and overlap on subsequent lines.
+  apply_win_opts(new_win)
+
   -- Build argv
   local cmd = { binary }
   for _, arg in ipairs(cfg.binary_args or {}) do
@@ -158,12 +188,18 @@ local function spawn(cfg)
 
   local term_opts = {
     cwd = cfg.cwd, -- nil = inherit Neovim's cwd
+    -- on_exit is a safety net only: TermClose owns cleanup when the process
+    -- exits normally. on_exit fires after TermClose, at which point state.jobid
+    -- has already been zeroed by cleanup(), so the jid guard makes it a no-op
+    -- in the normal path. It only does real work if TermClose was suppressed
+    -- (e.g. by another plugin's `autocmd! TermClose`).
     on_exit = function(jid, _, _)
       vim.schedule(function()
         if jid ~= state.jobid then
+          -- TermClose already ran cleanup(); nothing left to do.
           return
         end
-        logger.debug("terminal", "kimchi exited")
+        logger.debug("terminal", "kimchi exited (on_exit fallback — TermClose did not fire)")
         local win = state.winid
         local buf = state.bufnr
         cleanup()
@@ -209,7 +245,7 @@ local function spawn(cfg)
 
   -- Track external window close (e.g. user :q) — clear winid but keep process alive
   vim.api.nvim_create_autocmd("WinClosed", {
-    group = augroup,
+    group = ensure_augroup(),
     pattern = tostring(new_win),
     callback = function()
       if state.winid and tostring(state.winid) == tostring(new_win) then
@@ -221,7 +257,7 @@ local function spawn(cfg)
 
   -- Track terminal process exit via TermClose — full cleanup
   vim.api.nvim_create_autocmd("TermClose", {
-    group = augroup,
+    group = ensure_augroup(),
     buffer = state.bufnr,
     callback = function()
       logger.debug("terminal", "TermClose fired")
@@ -239,10 +275,11 @@ local function spawn(cfg)
     desc = "Clean up kimchi state on terminal process exit",
   })
 
-  apply_win_opts(new_win)
-  -- Keep the terminal pinned to the bottom (active prompt) when the user
-  -- leaves terminal mode, e.g. by clicking another window. See pin_to_bottom.
+  -- autocmds and pin must be set up after state.bufnr is assigned
   setup_leave_autocmds(state.bufnr)
+  -- Pin cursor to last line before entering terminal mode so Neovim starts
+  -- tailing from the correct position (the prompt), not from line 1.
+  pin_to_bottom(new_win)
   vim.cmd("startinsert")
   return true
 end
@@ -252,14 +289,17 @@ local function show(cfg)
   if not state.bufnr or not vim.api.nvim_buf_is_valid(state.bufnr) then
     return false
   end
-  local original = vim.api.nvim_get_current_win()
   local width = math.floor(vim.o.columns * (cfg.width_ratio or 0.35))
   local placement = (cfg.side == "left") and "topleft " or "botright "
   vim.cmd(placement .. width .. "vsplit")
   local win = vim.api.nvim_get_current_win()
+  -- Apply window cosmetics BEFORE setting the buffer so the display width is
+  -- correct when Neovim resizes the PTY to the newly-opened window.
+  apply_win_opts(win)
   vim.api.nvim_win_set_buf(win, state.bufnr)
   state.winid = win
-  apply_win_opts(win)
+  -- Pin cursor to last line so we re-enter tailing at the prompt, not mid-scroll.
+  pin_to_bottom(win)
   vim.cmd("startinsert")
   return true
 end
@@ -268,7 +308,7 @@ end
 local function hide()
   if state.winid and vim.api.nvim_win_is_valid(state.winid) then
     -- close=false so the buffer (and job) stay alive
-    vim.api.nvim_win_close(state.winid, false)
+    pcall(vim.api.nvim_win_close, state.winid, false)
   end
   state.winid = nil
 end
