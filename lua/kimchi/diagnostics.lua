@@ -1,79 +1,175 @@
----@brief Diagnostics context for kimchi.nvim.
---- Collects Neovim (LSP / IDE) diagnostics and builds the payload sent to
---- the kimchi terminal. Also owns the send and pick actions.
+---@brief Request LSP diagnostics and send them to the kimchi terminal.
+--- The send and pick actions use LSP pull diagnostics, not published records.
 ---@module 'kimchi.diagnostics'
 local M = {}
 
-local logger = require("kimchi.logger")
-local terminal = require("kimchi.terminal")
+local logger = require('kimchi.logger')
+local terminal = require('kimchi.terminal')
 
--- Display names indexed by vim.diagnostic.severity number (ERROR = 1 .. HINT = 4).
 local SEVERITY_NAMES = {
-  [vim.diagnostic.severity.ERROR] = "ERROR",
-  [vim.diagnostic.severity.WARN] = "WARN",
-  [vim.diagnostic.severity.INFO] = "INFO",
-  [vim.diagnostic.severity.HINT] = "HINT",
+  [vim.diagnostic.severity.ERROR] = 'ERROR',
+  [vim.diagnostic.severity.WARN] = 'WARN',
+  [vim.diagnostic.severity.INFO] = 'INFO',
+  [vim.diagnostic.severity.HINT] = 'HINT',
 }
 
--- =============================================================================
--- Collection
--- =============================================================================
+-- Support two Neovim API forms. The plugin supports Neovim 0.8 and newer.
+local function get_clients(bufnr)
+  if vim.lsp.get_clients ~= nil then
+    return vim.lsp.get_clients(bufnr and { bufnr = bufnr } or nil)
+  end
+  if bufnr ~= nil then
+    return vim.lsp.buf_get_clients(bufnr)
+  end
+  return vim.lsp.get_active_clients()
+end
 
---- Collect diagnostics as records.
----
---- @param scope "buffer" Current buffer, or "workspace" for all buffers.
---- @param min_severity string|nil Minimum severity name
----   ("error"|"warn"|"info"|"hint"). nil = all severities.
---- @return table records Each record:
----   { bufnr, path, lnum, end_lnum, severity, source, message }.
----   Sorted by path, then by line. lnum and end_lnum are 1-based.
-function M.collect(scope, min_severity)
-  local bufnr = (scope == "workspace") and nil or 0
-  local diags = vim.diagnostic.get(bufnr)
+local function supports(client, method)
+  -- Neovim 0.11 expects self as the first argument. Neovim 0.8 expects it
+  -- in the second argument. This call shape works for both forms.
+  return client.supports_method(client, method)
+end
 
-  -- Filter in Lua (not via the vim.diagnostic.get severity option) so both
-  -- scopes share one code path and no option-form assumptions are needed.
+-- LSP results can have kind = "unchanged". Keep full reports so that the
+-- next pull still has concrete records to send.
+local report_cache = {}
+
+local function update_report(client, uri, report)
+  local reports = report_cache[client.id]
+  if reports == nil then
+    reports = {}
+    report_cache[client.id] = reports
+  end
+  if report.kind == "unchanged" then
+    return reports[uri]
+  end
+  if report.kind == "full" then
+    reports[uri] = { resultId = report.resultId, items = report.items or {} }
+  end
+  return reports[uri]
+end
+
+local function make_record(client, uri, d)
+  local bufnr = vim.uri_to_bufnr(uri)
+  local range = d.range or {}
+  local start_pos = range.start or {}
+  local end_pos = range["end"] or {}
+  local lnum = (start_pos.line or 0) + 1
+  local end_lnum = (end_pos.line or 0) + 1
+  if end_lnum < lnum then
+    end_lnum = lnum
+  end
+  return {
+    bufnr = bufnr,
+    path = vim.api.nvim_buf_get_name(bufnr),
+    lnum = lnum,
+    end_lnum = end_lnum,
+    severity = d.severity or vim.diagnostic.severity.ERROR,
+    source = d.source or client.name,
+    message = string.gsub(d.message or "", "\n", " "),
+  }
+end
+
+local function sort_and_filter(records, min_severity)
   local max_severity = nil
   if min_severity ~= nil then
     max_severity = vim.diagnostic.severity[string.upper(min_severity)]
   end
-
-  local records = {}
-  for _, d in ipairs(diags) do
-    local severity = d.severity or vim.diagnostic.severity.ERROR
-    if max_severity == nil or severity <= max_severity then
-      local lnum = d.lnum + 1 -- vim.diagnostic lnum is 0-based
-      local end_lnum = d.end_lnum ~= nil and (d.end_lnum + 1) or lnum
-      if end_lnum < lnum then
-        end_lnum = lnum
-      end
-      local path = ""
-      if d.bufnr and vim.api.nvim_buf_is_valid(d.bufnr) then
-        path = vim.api.nvim_buf_get_name(d.bufnr)
-      end
-      records[#records + 1] = {
-        bufnr = d.bufnr,
-        path = path,
-        lnum = lnum,
-        end_lnum = end_lnum,
-        severity = severity,
-        source = d.source or "unknown",
-        -- Newlines become spaces so each payload entry stays on one line.
-        message = string.gsub(d.message or "", "\n", " "),
-      }
-    end
-  end
-
-  -- Deterministic order: by path, then by line.
+  records = vim.tbl_filter(function(record)
+    return max_severity == nil or record.severity <= max_severity
+  end, records)
   table.sort(records, function(a, b)
     if a.path ~= b.path then
       return a.path < b.path
     end
     return a.lnum < b.lnum
   end)
-
-  logger.debug("diagnostics", "collect(" .. tostring(scope) .. "): " .. #records .. " record(s)")
   return records
+end
+
+--- Request diagnostics directly from supporting LSP clients.
+--- @param scope "buffer" Current buffer, or "workspace" for all files.
+--- @param min_severity string|nil Severity name, or nil for all records.
+--- @param on_done fun(records: table, errors: string[], unsupported: string[])
+---   Receives records at or above the minimum severity, request errors, and
+---   names of clients that do not support the LSP pull method.
+---   No fallback to vim.diagnostic.get() occurs.
+function M.request(scope, min_severity, on_done)
+  local bufnr = (scope == "buffer") and vim.api.nvim_get_current_buf() or nil
+  local method = (scope == "buffer") and "textDocument/diagnostic" or "workspace/diagnostic"
+  local clients = get_clients(bufnr)
+  local records, errors, unsupported = {}, {}, {}
+  local pending = 0
+  local completed = false
+
+  for _, client in ipairs(clients) do
+    if client.name ~= nil and not supports(client, method) then
+      unsupported[#unsupported + 1] = client.name
+    end
+  end
+
+  local function finish_client()
+    pending = pending - 1
+    if pending == 0 and not completed then
+      completed = true
+      on_done(sort_and_filter(records, min_severity), errors, unsupported)
+    end
+  end
+
+  for _, client in ipairs(clients) do
+    if supports(client, method) then
+      pending = pending + 1
+      local params = { previousResultIds = {} }
+      if bufnr ~= nil then
+        local uri = vim.uri_from_bufnr(bufnr)
+        local previous = report_cache[client.id] and report_cache[client.id][uri]
+        params = {
+          textDocument = { uri = uri },
+          previousResultId = previous and previous.resultId or nil,
+        }
+      else
+        for uri, report in pairs(report_cache[client.id] or {}) do
+          if report.resultId ~= nil then
+            params.previousResultIds[#params.previousResultIds + 1] = {
+              uri = uri,
+              value = report.resultId,
+            }
+          end
+        end
+      end
+
+      local request_id = client:request(method, params, function(err, result)
+        if err ~= nil then
+          errors[#errors + 1] = client.name .. ": " .. (err.message or "request failed")
+        elseif result == nil then
+          errors[#errors + 1] = client.name .. ": empty response"
+        elseif scope == "buffer" then
+          local uri = params.textDocument.uri
+          local report = update_report(client, uri, result)
+          for _, item in ipairs((report and report.items) or {}) do
+            records[#records + 1] = make_record(client, uri, item)
+          end
+        else
+          for _, report in ipairs(result.items or {}) do
+            local cached = update_report(client, report.uri, report)
+            for _, item in ipairs((cached and cached.items) or {}) do
+              records[#records + 1] = make_record(client, cached.uri or report.uri, item)
+            end
+          end
+        end
+        finish_client()
+      end, bufnr)
+      if not request_id then
+        errors[#errors + 1] = client.name .. ": request was rejected"
+        finish_client()
+      end
+    end
+  end
+
+  if pending == 0 and not completed then
+    completed = true
+    on_done({}, errors, unsupported)
+  end
 end
 
 -- =============================================================================
@@ -228,13 +324,19 @@ function M.send(scope, term_cfg)
   local config = require("kimchi").get_config() or {}
   local dcfg = config.diagnostics or {}
 
-  local records = M.collect(scope, dcfg.severity)
-  if #records == 0 then
-    vim.notify("[Kimchi] No diagnostics to send", vim.log.levels.WARN)
-    return
-  end
-
-  deliver(records, term_cfg)
+  M.request(scope, dcfg.severity, function(records, errors, unsupported)
+    if #errors > 0 then
+      vim.notify("[Kimchi] LSP diagnostic requests failed: " .. table.concat(errors, "; "), vim.log.levels.WARN)
+    end
+    if #unsupported > 0 then
+      vim.notify("[Kimchi] LSP pull diagnostics not supported by: " .. table.concat(unsupported, ", "), vim.log.levels.WARN)
+    end
+    if #records == 0 then
+      vim.notify("[Kimchi] No diagnostics to send", vim.log.levels.WARN)
+      return
+    end
+    deliver(records, term_cfg)
+  end)
 end
 
 --- Pick diagnostics from a searchable list, then send the selection.
@@ -250,63 +352,71 @@ function M.pick(scope, term_cfg)
     return
   end
 
-  local remaining = M.collect(scope, nil)
-  if #remaining == 0 then
-    vim.notify("[Kimchi] No diagnostics to send", vim.log.levels.WARN)
-    return
-  end
-
-  pick_state = { selected = {} }
-
-  local function fmt(r)
-    local where = r.path ~= "" and r.path or ("(unnamed buffer " .. tostring(r.bufnr) .. ")")
-    return string.format(
-      "%s:%d [%s] %s (%s)",
-      where,
-      r.lnum,
-      SEVERITY_NAMES[r.severity] or "?",
-      r.message,
-      r.source
-    )
-  end
-
-  local function finish()
-    local selected = pick_state.selected
-    pick_state = nil
-    if #selected == 0 then
-      vim.notify("[Kimchi] No diagnostics selected", vim.log.levels.INFO)
-      return
+  M.request(scope, nil, function(records, errors, unsupported)
+    if #errors > 0 then
+      vim.notify("[Kimchi] LSP diagnostic requests failed: " .. table.concat(errors, "; "), vim.log.levels.WARN)
     end
-    deliver(selected, term_cfg)
-  end
-
-  local function open_select()
+    if #unsupported > 0 then
+      vim.notify("[Kimchi] LSP pull diagnostics not supported by: " .. table.concat(unsupported, ", "), vim.log.levels.WARN)
+    end
+    local remaining = records
     if #remaining == 0 then
-      -- Every record was picked — send the selection.
-      finish()
+      vim.notify("[Kimchi] No diagnostics to send", vim.log.levels.WARN)
       return
     end
-    vim.ui.select(remaining, {
-      prompt = "Kimchi diagnostics (Esc sends the selection)",
-      format_item = fmt,
-      kind = "kimchi-diagnostics",
-    }, function(choice)
-      if choice == nil then
+
+    pick_state = { selected = {} }
+
+    local function fmt(r)
+      local where = r.path ~= "" and r.path or ("(unnamed buffer " .. tostring(r.bufnr) .. ")")
+      return string.format(
+        "%s:%d [%s] %s (%s)",
+        where,
+        r.lnum,
+        SEVERITY_NAMES[r.severity] or "?",
+        r.message,
+        r.source
+      )
+    end
+
+    local function finish()
+      local selected = pick_state.selected
+      pick_state = nil
+      if #selected == 0 then
+        vim.notify("[Kimchi] No diagnostics selected", vim.log.levels.INFO)
+        return
+      end
+      deliver(selected, term_cfg)
+    end
+
+    local function open_select()
+      if #remaining == 0 then
+        -- Every record was picked — send the selection.
         finish()
         return
       end
-      for i, r in ipairs(remaining) do
-        if r == choice then
-          table.remove(remaining, i)
-          break
+      vim.ui.select(remaining, {
+        prompt = "Kimchi diagnostics (Esc sends the selection)",
+        format_item = fmt,
+        kind = "kimchi-diagnostics",
+      }, function(choice)
+        if choice == nil then
+          finish()
+          return
         end
-      end
-      pick_state.selected[#pick_state.selected + 1] = choice
-      open_select()
-    end)
-  end
+        for i, r in ipairs(remaining) do
+          if r == choice then
+            table.remove(remaining, i)
+            break
+          end
+        end
+        pick_state.selected[#pick_state.selected + 1] = choice
+        open_select()
+      end)
+    end
 
-  open_select()
+    open_select()
+  end)
 end
 
 return M

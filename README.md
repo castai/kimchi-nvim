@@ -95,8 +95,8 @@ keymaps = {
 | `:KimchiContinue` | Continue the last session with `--continue` flag |
 | `:KimchiAttachFile` | Send current file (or explorer selection) as `@/path/to/file ` |
 | `:KimchiAttachSelection` | Send last visual selection as `@/path/to/file:32-43 ` |
-| `:KimchiSendDiagnostics` | Send current-buffer diagnostics to the kimchi prompt (`!` = all buffers) |
-| `:KimchiPickDiagnostics` | Pick diagnostics from a searchable list, then send (`!` = all buffers) |
+| `:KimchiSendDiagnostics` | Send current-buffer diagnostics to the kimchi prompt (`!` = workspace) |
+| `:KimchiPickDiagnostics` | Pick diagnostics from a searchable list, then send (`!` = workspace) |
 
 ## Usage
 
@@ -170,6 +170,13 @@ Terminal mode can't be engaged under `--headless`, so verify by hand:
 <leader>kp   — pick diagnostics from a searchable list, then send
 ```
 
+Both commands request fresh LSP diagnostics. `:KimchiSendDiagnostics` and
+`:KimchiPickDiagnostics` use `textDocument/diagnostic` for the current
+buffer. Their `!` variants use `workspace/diagnostic`. The LSP server must
+support these methods from LSP 3.17. There is no fallback to other
+Neovim diagnostic sources. A notification names unsupported clients and
+request errors.
+
 The payload is pasted into the kimchi prompt as one multi-line bracketed
 paste — it is **not** submitted. Review it, add context if you want, then
 press Enter. Example payload:
@@ -199,7 +206,7 @@ picks sends nothing. `!` widens the candidate list to all buffers;
 #### Verifying diagnostics delivery (manual)
 
 Terminal mode can't be engaged under `--headless`, so verify by hand in a
-real session with a running LSP:
+real session with an LSP server that supports pull diagnostics:
 
 1. Open a file with at least one error, press `<leader>kd`. Expect the
    multi-line payload pasted into the prompt as **one unsubmitted message** —
@@ -316,7 +323,7 @@ nvim --headless --clean \
 # max_items truncation (the expected mention path is read from the buffer so
 # symlinked /tmp on macOS does not break the comparison):
 nvim --headless --clean \
-  +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; local ns=vim.api.nvim_create_namespace("kimchi_test"); vim.cmd("new"); local b=vim.api.nvim_get_current_buf(); vim.api.nvim_buf_set_name(b,"/tmp/kimchi_test.lua"); local name=vim.api.nvim_buf_get_name(b); vim.diagnostic.set(ns,b,{{lnum=9,end_lnum=9,col=0,end_col=5,severity=vim.diagnostic.severity.ERROR,source="lua_ls",message="Undefined global `foo`"},{lnum=41,end_lnum=41,col=0,end_col=3,severity=vim.diagnostic.severity.WARN,source="lua_ls",message="Unused local `bar`"},{lnum=60,end_lnum=60,col=0,end_col=1,severity=vim.diagnostic.severity.HINT,source="lua_ls",message="just a hint"}}); local d=require("kimchi.diagnostics"); assert(#d.collect("buffer","error")==1,"FILTER_FAIL"); assert(#d.collect("buffer",nil)==3,"ALL_FAIL"); local recs=d.collect("buffer","warn"); assert(#recs==2,"WARN_FAIL"); local payload=d.build_payload(recs,{prompt="Fix these diagnostics",max_items=0}); local expected="Fix these diagnostics in @"..name..":10-42 :\n\n1. line 10 [ERROR] (lua_ls): Undefined global `foo`\n2. line 42 [WARN] (lua_ls): Unused local `bar`"; assert(payload==expected,"PAYLOAD_FAIL: "..payload); local p2,s2,t2=d.build_payload(recs,{prompt="Fix these diagnostics",max_items=1}); assert(s2==1 and t2==2,"TRUNC_COUNT_FAIL"); assert(p2:find("showing 1 of 2",1,true),"TRUNC_LINE_FAIL"); print("DIAG_PAYLOAD_OK")' \
+  +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; vim.cmd("new"); local b=vim.api.nvim_get_current_buf(); vim.api.nvim_buf_set_name(b,"/tmp/kimchi_test.lua"); local name=vim.api.nvim_buf_get_name(b); local client={id=1,name="lua_ls",supports_method=function() return true end,request=function(_,_,_,handler) handler(nil,{kind="full",items={{severity=1,source="lua_ls",message="Undefined global `foo`",range={start={line=9},["end"]={line=9}}},{severity=2,source="lua_ls",message="Unused local `bar`",range={start={line=41},["end"]={line=41}}},{severity=4,source="lua_ls",message="just a hint",range={start={line=60},["end"]={line=60}}}}}) return 1 end}; vim.lsp.get_clients=function() return {client} end; local d=require("kimchi.diagnostics"); d.request("buffer","warn",function(recs,errors) assert(#errors==0,"LSP_FAIL"); assert(#recs==2,"FILTER_FAIL"); local payload=d.build_payload(recs,{prompt="Fix these diagnostics",max_items=0}); local expected="Fix these diagnostics in @"..name..":10-42 :\n\n1. line 10 [ERROR] (lua_ls): Undefined global `foo`\n2. line 42 [WARN] (lua_ls): Unused local `bar`"; assert(payload==expected,"PAYLOAD_FAIL: "..payload); local p2,s2,t2=d.build_payload(recs,{prompt="Fix these diagnostics",max_items=1}); assert(s2==1 and t2==2,"TRUNC_COUNT_FAIL"); assert(p2:find("showing 1 of 2",1,true),"TRUNC_LINE_FAIL"); print("DIAG_PAYLOAD_OK") end)' \
   +qa 2>&1 | grep -q DIAG_PAYLOAD_OK
 
 # Commands register with bang variants, the empty-diagnostics path does not
