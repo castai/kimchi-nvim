@@ -1,10 +1,10 @@
 ---@brief Request LSP diagnostics and send them to the kimchi terminal.
---- The send and pick actions use LSP pull diagnostics, not published records.
+--- The actions request pull diagnostics when an LSP server supports them.
+--- Other LSP clients use their published Neovim diagnostics namespaces.
 ---@module 'kimchi.diagnostics'
 local M = {}
 
-local logger = require('kimchi.logger')
-local terminal = require('kimchi.terminal')
+local terminal = require("kimchi.terminal")
 
 local SEVERITY_NAMES = {
   [vim.diagnostic.severity.ERROR] = 'ERROR',
@@ -87,24 +87,52 @@ local function sort_and_filter(records, min_severity)
   return records
 end
 
---- Request diagnostics directly from supporting LSP clients.
---- @param scope "buffer" Current buffer, or "workspace" for all files.
+local function collect_published(client, bufnr)
+  if vim.lsp.diagnostic == nil or vim.lsp.diagnostic.get_namespace == nil then
+    return {}
+  end
+  local namespace = vim.lsp.diagnostic.get_namespace(client.id, false)
+  local records = {}
+  for _, d in ipairs(vim.diagnostic.get(bufnr, { namespace = namespace })) do
+    local path = ""
+    if d.bufnr ~= nil and vim.api.nvim_buf_is_valid(d.bufnr) then
+      path = vim.api.nvim_buf_get_name(d.bufnr)
+    end
+    local lnum = d.lnum + 1
+    local end_lnum = d.end_lnum ~= nil and (d.end_lnum + 1) or lnum
+    records[#records + 1] = {
+      bufnr = d.bufnr,
+      path = path,
+      lnum = lnum,
+      end_lnum = math.max(end_lnum, lnum),
+      severity = d.severity or vim.diagnostic.severity.ERROR,
+      source = d.source or client.name,
+      message = string.gsub(d.message or "", "\n", " "),
+    }
+  end
+  return records
+end
+
+--- Request diagnostics from attached LSP clients.
+--- @param scope "buffer" Current buffer, or "workspace" for all buffers.
 --- @param min_severity string|nil Severity name, or nil for all records.
---- @param on_done fun(records: table, errors: string[], unsupported: string[])
----   Receives records at or above the minimum severity, request errors, and
----   names of clients that do not support the LSP pull method.
----   No fallback to vim.diagnostic.get() occurs.
+--- @param on_done fun(records: table, errors: string[])
+---   Receives records at or above the minimum severity and request errors.
+---   Supporting clients use pull requests. Other clients use only their own
+---   published LSP diagnostic namespace, never arbitrary plugin namespaces.
 function M.request(scope, min_severity, on_done)
   local bufnr = (scope == "buffer") and vim.api.nvim_get_current_buf() or nil
   local method = (scope == "buffer") and "textDocument/diagnostic" or "workspace/diagnostic"
   local clients = get_clients(bufnr)
-  local records, errors, unsupported = {}, {}, {}
+  local records, errors = {}, {}
   local pending = 0
   local completed = false
 
   for _, client in ipairs(clients) do
-    if client.name ~= nil and not supports(client, method) then
-      unsupported[#unsupported + 1] = client.name
+    if not supports(client, method) then
+      -- Servers such as gopls publish push diagnostics but do not support
+      -- pull requests. Restrict each fallback to that client's namespace.
+      vim.list_extend(records, collect_published(client, bufnr))
     end
   end
 
@@ -112,7 +140,7 @@ function M.request(scope, min_severity, on_done)
     pending = pending - 1
     if pending == 0 and not completed then
       completed = true
-      on_done(sort_and_filter(records, min_severity), errors, unsupported)
+      on_done(sort_and_filter(records, min_severity), errors)
     end
   end
 
@@ -168,7 +196,7 @@ function M.request(scope, min_severity, on_done)
 
   if pending == 0 and not completed then
     completed = true
-    on_done({}, errors, unsupported)
+    on_done(sort_and_filter(records, min_severity), errors)
   end
 end
 
@@ -189,7 +217,7 @@ end
 --- `(unnamed buffer B)`. The payload never ends with a newline — a trailing
 --- newline would submit the message in the kimchi prompt.
 ---
---- @param records table[] Records from M.collect().
+--- @param records table[] Records from M.request().
 --- @param opts table|nil { prompt = string, max_items = number (0 = unlimited) }.
 --- @return string payload
 --- @return integer shown Number of records included.
@@ -324,12 +352,9 @@ function M.send(scope, term_cfg)
   local config = require("kimchi").get_config() or {}
   local dcfg = config.diagnostics or {}
 
-  M.request(scope, dcfg.severity, function(records, errors, unsupported)
+  M.request(scope, dcfg.severity, function(records, errors)
     if #errors > 0 then
       vim.notify("[Kimchi] LSP diagnostic requests failed: " .. table.concat(errors, "; "), vim.log.levels.WARN)
-    end
-    if #unsupported > 0 then
-      vim.notify("[Kimchi] LSP pull diagnostics not supported by: " .. table.concat(unsupported, ", "), vim.log.levels.WARN)
     end
     if #records == 0 then
       vim.notify("[Kimchi] No diagnostics to send", vim.log.levels.WARN)
@@ -351,16 +376,15 @@ function M.pick(scope, term_cfg)
     vim.notify("[Kimchi] A diagnostics picker is already open", vim.log.levels.WARN)
     return
   end
+  pick_state = { requested = true }
 
-  M.request(scope, nil, function(records, errors, unsupported)
+  M.request(scope, nil, function(records, errors)
     if #errors > 0 then
       vim.notify("[Kimchi] LSP diagnostic requests failed: " .. table.concat(errors, "; "), vim.log.levels.WARN)
     end
-    if #unsupported > 0 then
-      vim.notify("[Kimchi] LSP pull diagnostics not supported by: " .. table.concat(unsupported, ", "), vim.log.levels.WARN)
-    end
     local remaining = records
     if #remaining == 0 then
+      pick_state = nil
       vim.notify("[Kimchi] No diagnostics to send", vim.log.levels.WARN)
       return
     end

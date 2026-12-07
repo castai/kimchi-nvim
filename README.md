@@ -170,12 +170,12 @@ Terminal mode can't be engaged under `--headless`, so verify by hand:
 <leader>kp   — pick diagnostics from a searchable list, then send
 ```
 
-Both commands request fresh LSP diagnostics. `:KimchiSendDiagnostics` and
-`:KimchiPickDiagnostics` use `textDocument/diagnostic` for the current
-buffer. Their `!` variants use `workspace/diagnostic`. The LSP server must
-support these methods from LSP 3.17. There is no fallback to other
-Neovim diagnostic sources. A notification names unsupported clients and
-request errors.
+Both commands read diagnostics from LSP clients. Clients that support
+LSP 3.17 pull diagnostics use `textDocument/diagnostic` or
+`workspace/diagnostic`. Other clients, including gopls, use published
+diagnostics from their own Neovim LSP namespaces. Diagnostics from unrelated
+Neovim diagnostic namespaces stay excluded. Request failures are reported.
+The `!` variants cover the workspace instead of the current buffer.
 
 The payload is pasted into the kimchi prompt as one multi-line bracketed
 paste — it is **not** submitted. Review it, add context if you want, then
@@ -206,7 +206,7 @@ picks sends nothing. `!` widens the candidate list to all buffers;
 #### Verifying diagnostics delivery (manual)
 
 Terminal mode can't be engaged under `--headless`, so verify by hand in a
-real session with an LSP server that supports pull diagnostics:
+real session with a running LSP server:
 
 1. Open a file with at least one error, press `<leader>kd`. Expect the
    multi-line payload pasted into the prompt as **one unsubmitted message** —
@@ -332,6 +332,12 @@ nvim --headless --clean \
 nvim --headless --clean \
   +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; require("kimchi").setup{}; local cmds=vim.api.nvim_get_commands({}); assert(cmds["KimchiSendDiagnostics"] and cmds["KimchiPickDiagnostics"],"CMD_FAIL"); vim.cmd("KimchiSendDiagnostics"); vim.cmd("KimchiSendDiagnostics!"); vim.cmd("KimchiPickDiagnostics!"); assert(not require("kimchi.terminal").is_running(),"SPAWN_FAIL"); local n=0; for _,m in ipairs(vim.api.nvim_get_keymap("n")) do if m.desc and m.desc:sub(1,7)=="Kimchi:" then n=n+1 end end; assert(n==8,"KEYMAP_FAIL: "..n); print("DIAG_WIRING_OK")' \
   +qa 2>&1 | grep -q DIAG_WIRING_OK
+
+# Push-only LSP clients (for example gopls) use native LSP diagnostics.
+# Diagnostics from unrelated plugin namespaces must not appear:
+nvim --headless --clean \
+  +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; local b=vim.api.nvim_get_current_buf(); local client={id=1,name="gopls",supports_method=function() return false end}; vim.lsp.get_clients=function() return {client} end; vim.lsp.get_client_by_id=function() return client end; local ns=vim.lsp.diagnostic.get_namespace(1,false); vim.diagnostic.set(ns,b,{{lnum=0,col=0,severity=1,source="gopls",message="real gopls error"}}); vim.diagnostic.set(vim.api.nvim_create_namespace("other-plugin"),b,{{lnum=2,col=0,severity=1,source="other",message="DO NOT SEND"}}); require("kimchi.diagnostics").request("buffer","error",function(records) assert(#records==1 and records[1].message=="real gopls error","NATIVE_LSP_FAIL: "..vim.inspect(records)); assert(records[1].source=="gopls","NATIVE_SOURCE_FAIL"); print("NATIVE_LSP_OK") end)' \
+  +qa 2>&1 | grep -q NATIVE_LSP_OK
 
 # TermLeave handling is present in source:
 grep -q TermLeave lua/kimchi/terminal.lua
