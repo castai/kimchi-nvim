@@ -170,12 +170,21 @@ Terminal mode can't be engaged under `--headless`, so verify by hand:
 <leader>kp   — pick diagnostics from a searchable list, then send
 ```
 
-Both commands read diagnostics from LSP clients. Clients that support
-LSP 3.17 pull diagnostics use `textDocument/diagnostic` or
-`workspace/diagnostic`. Other clients, including gopls, use published
-diagnostics from their own Neovim LSP namespaces. Diagnostics from unrelated
-Neovim diagnostic namespaces stay excluded. Request failures are reported.
-The `!` variants cover the workspace instead of the current buffer.
+Both commands use `textDocument/diagnostic` for the current buffer and
+`workspace/diagnostic` for the workspace when a client supports these
+LSP 3.17 pull requests. Other clients use their own published Neovim
+LSP diagnostic namespace. This includes gopls. The commands do not use
+diagnostics from unrelated Neovim diagnostic namespaces.
+
+Pull requests return diagnostics reported by the server. Native fallback
+results use diagnostics that the server published to Neovim for buffers
+that the client serves. They may not include unopened files. Direct LSP request errors are
+reported. An unsupported pull request uses the native fallback without an
+error notification.
+
+Use the command without `!` for the current buffer. Use `!` for workspace
+scope. A real gopls integration check retrieved the actual server error:
+`undefined: kimchiMissingFunction`.
 
 The payload is pasted into the kimchi prompt as one multi-line bracketed
 paste — it is **not** submitted. Review it, add context if you want, then
@@ -200,7 +209,7 @@ fzf-lua, dressing.nvim, snacks) styles the list automatically.
 `vim.ui.select` is single-select: each pick is added to the selection and
 the list re-opens without the picked item. Press `Esc` to end the loop — the
 accumulated selection is pasted into the kimchi prompt. Cancelling with zero
-picks sends nothing. `!` widens the candidate list to all buffers;
+picks sends nothing. `!` requests workspace candidates.
 `:KimchiPickDiagnostics!` has no default keymap.
 
 #### Verifying diagnostics delivery (manual)
@@ -214,8 +223,8 @@ real session with a running LSP server:
    insert mode.
 2. In a file with no diagnostics, run `:KimchiSendDiagnostics`. Expect a
    warn notify and **no** terminal spawn.
-3. Press `<leader>kD`. Expect diagnostics from all open buffers, each entry
-   prefixed with its `path:line`.
+3. Press `<leader>kD`. Each entry must have its file path and line number.
+   Native fallback results cover the diagnostics that Neovim published.
 4. Press `<leader>kp`. Pick one item; the list re-opens without it. Pick a
    second item, then press `Esc`. Expect a payload with exactly those two
    entries.
