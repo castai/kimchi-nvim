@@ -143,6 +143,26 @@ local function _create_context_commands()
   end, { desc = "Send visual selection as @mention to kimchi terminal", force = true })
 end
 
+local function _create_diagnostic_commands()
+  -- :KimchiSendDiagnostics
+  -- Sends diagnostics to the kimchi terminal as one multi-line paste.
+  -- Default scope: current buffer. With ! : all buffers (workspace).
+  -- Pastes and focuses the terminal; does not submit — the user presses Enter.
+  vim.api.nvim_create_user_command("KimchiSendDiagnostics", function(opts)
+    local scope = opts.bang and "workspace" or "buffer"
+    require("kimchi.diagnostics").send(scope, term_cfg())
+  end, { desc = "Send diagnostics to kimchi terminal (! = workspace)", bang = true, force = true })
+
+  -- :KimchiPickDiagnostics
+  -- Searchable list over diagnostics (vim.ui.select). Each pick is added to
+  -- the selection and the list re-opens; Esc sends the accumulated selection.
+  -- Default scope: current buffer. With ! : all buffers (workspace).
+  vim.api.nvim_create_user_command("KimchiPickDiagnostics", function(opts)
+    local scope = opts.bang and "workspace" or "buffer"
+    require("kimchi.diagnostics").pick(scope, term_cfg())
+  end, { desc = "Pick diagnostics to send to kimchi terminal (! = workspace)", bang = true, force = true })
+end
+
 local function _setup_keymaps(config)
   local keymaps = config.keymaps
   if not keymaps then
@@ -193,6 +213,24 @@ local function _setup_keymaps(config)
     -- '</'> marks before the command reads them via getpos("'<") / getpos("'>")
     vim.keymap.set("v", keymaps.attach_selection, "<Esc><cmd>KimchiAttachSelection<cr>", {
       desc = "Kimchi: attach selection to terminal",
+      silent = true,
+    })
+  end
+  if keymaps.send_diagnostics and keymaps.send_diagnostics ~= false then
+    vim.keymap.set("n", keymaps.send_diagnostics, "<cmd>KimchiSendDiagnostics<cr>", {
+      desc = "Kimchi: send buffer diagnostics to terminal",
+      silent = true,
+    })
+  end
+  if keymaps.send_workspace_diagnostics and keymaps.send_workspace_diagnostics ~= false then
+    vim.keymap.set("n", keymaps.send_workspace_diagnostics, "<cmd>KimchiSendDiagnostics!<cr>", {
+      desc = "Kimchi: send workspace diagnostics to terminal",
+      silent = true,
+    })
+  end
+  if keymaps.pick_diagnostics and keymaps.pick_diagnostics ~= false then
+    vim.keymap.set("n", keymaps.pick_diagnostics, "<cmd>KimchiPickDiagnostics<cr>", {
+      desc = "Kimchi: pick diagnostics to send to terminal",
       silent = true,
     })
   end
@@ -300,6 +338,7 @@ function M.setup(opts)
 
   _create_commands()
   _create_context_commands()
+  _create_diagnostic_commands()
   _create_file_commands()
   _setup_keymaps(M.state.config)
 

@@ -8,12 +8,20 @@ local M = {}
 ---@field auto_close? boolean Close the window when kimchi exits (default true)
 ---@field env? table<string, string> Extra environment variables passed to the process
 
+---@class KimchiDiagnosticsConfig
+---@field severity? "error"|"warn"|"info"|"hint" Minimum severity to send (default "error")
+---@field prompt? string Instruction line prepended to the payload (default "Fix these diagnostics")
+---@field max_items? number Maximum diagnostics per payload; 0 = unlimited (default 50)
+
 ---@class KimchiKeymapsConfig
 ---@field toggle? string|false Toggle terminal keymap (default "<leader>kc")
 ---@field new_session? string|false New session keymap (default "<leader>kn")
 ---@field continue_session? string|false Continue session keymap (default "<leader>kr")
 ---@field attach_file? string|false Attach file keymap (default "<leader>kf")
 ---@field attach_selection? string|false Attach selection keymap (default "<leader>ks")
+---@field send_diagnostics? string|false Send current-buffer diagnostics keymap (default "<leader>kd")
+---@field send_workspace_diagnostics? string|false Send workspace diagnostics keymap (default "<leader>kD")
+---@field pick_diagnostics? string|false Pick diagnostics to send keymap (default "<leader>kp")
 ---@field escape? string|false Terminal-mode escape key (default false; set e.g. "<Esc>" to enable)
 
 ---@class KimchiConfig
@@ -21,6 +29,7 @@ local M = {}
 ---@field binary_args? string[] Extra CLI arguments passed on every spawn
 ---@field log_level? "trace"|"debug"|"info"|"warn"|"error" Log level (default "info")
 ---@field terminal? KimchiTerminalConfig Terminal window settings
+---@field diagnostics? KimchiDiagnosticsConfig Diagnostics send settings
 ---@field keymaps? KimchiKeymapsConfig Keymap configuration
 
 ---@type KimchiConfig
@@ -34,12 +43,20 @@ M.defaults = {
 		auto_close = true, -- close the window when kimchi exits
 		env = {}, -- extra environment variables passed to the process
 	},
+	diagnostics = {
+		severity = "error", -- minimum severity to send: "error" | "warn" | "info" | "hint"
+		prompt = "Fix these diagnostics", -- instruction line prepended to the payload
+		max_items = 50, -- max diagnostics per payload; 0 = unlimited
+	},
 	keymaps = {
 		toggle = "<leader>kc",
 		new_session = "<leader>kn",
 		continue_session = "<leader>kr",
 		attach_file = "<leader>kf",
 		attach_selection = "<leader>ks",
+		send_diagnostics = "<leader>kd",
+		send_workspace_diagnostics = "<leader>kD",
+		pick_diagnostics = "<leader>kp",
 		escape = false, -- terminal-mode escape key (string to set, false to disable)
 	},
 }
@@ -71,13 +88,32 @@ function M.validate(config)
 	end
 	if config.keymaps ~= nil then
 		assert(type(config.keymaps) == "table", "keymaps must be a table or nil")
-		for _, km in ipairs({ "toggle", "new_session", "continue_session", "attach_file", "attach_selection", "escape" }) do
+		for _, km in ipairs({ "toggle", "new_session", "continue_session", "attach_file", "attach_selection", "send_diagnostics", "send_workspace_diagnostics", "pick_diagnostics", "escape" }) do
 			if config.keymaps[km] ~= nil then
 				assert(
 					type(config.keymaps[km]) == "string" or config.keymaps[km] == false,
 					"keymaps." .. km .. " must be a string or false"
 				)
 			end
+		end
+	end
+	if config.diagnostics ~= nil then
+		assert(type(config.diagnostics) == "table", "diagnostics must be a table or nil")
+		local valid_severities = { error = true, warn = true, info = true, hint = true }
+		if config.diagnostics.severity ~= nil then
+			assert(
+				valid_severities[config.diagnostics.severity] == true,
+				"diagnostics.severity must be one of: error, warn, info, hint"
+			)
+		end
+		if config.diagnostics.prompt ~= nil then
+			assert(type(config.diagnostics.prompt) == "string", "diagnostics.prompt must be a string")
+		end
+		if config.diagnostics.max_items ~= nil then
+			assert(
+				type(config.diagnostics.max_items) == "number" and config.diagnostics.max_items >= 0,
+				"diagnostics.max_items must be a number >= 0"
+			)
 		end
 	end
 	return true
