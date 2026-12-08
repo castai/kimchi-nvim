@@ -25,6 +25,9 @@ staying inside Neovim.
     { "<leader>kr", "<cmd>KimchiContinue<cr>", desc = "Continue last Kimchi session" },
     { "<leader>kf", "<cmd>KimchiAttachFile<cr>", desc = "Attach file to Kimchi" },
     { "<leader>ks", "<cmd>KimchiAttachSelection<cr>", desc = "Attach selection to Kimchi" },
+    { "<leader>kd", "<cmd>KimchiSendDiagnostics<cr>", desc = "Send diagnostics to Kimchi" },
+    { "<leader>kD", "<cmd>KimchiSendDiagnostics!<cr>", desc = "Send workspace diagnostics to Kimchi" },
+    { "<leader>kp", "<cmd>KimchiPickDiagnostics<cr>", desc = "Pick diagnostics to send to Kimchi" },
   },
   config = function()
     require("kimchi").setup({
@@ -52,12 +55,21 @@ require("kimchi").setup({
     env         = {},      -- extra environment variables, e.g. { NO_COLOR = "1" }
   },
 
+  diagnostics = {
+    severity  = "error",                 -- minimum severity to send: "error" | "warn" | "info" | "hint"
+    prompt    = "Fix these diagnostics", -- instruction line prepended to the payload
+    max_items = 50,                      -- max diagnostics per payload; 0 = unlimited
+  },
+
   keymaps = {
     toggle           = "<leader>kc", -- open / focus / hide the terminal
     new_session      = "<leader>kn", -- start a fresh session
     continue_session = "<leader>kr", -- continue the last session
     attach_file      = "<leader>kf", -- attach current file as @mention
     attach_selection = "<leader>ks", -- attach visual selection as @mention
+    send_diagnostics           = "<leader>kd", -- send current-buffer diagnostics
+    send_workspace_diagnostics = "<leader>kD", -- send workspace diagnostics
+    pick_diagnostics           = "<leader>kp", -- pick diagnostics to send
   },
 
   log_level = "info", -- "trace" | "debug" | "info" | "warn" | "error"
@@ -83,6 +95,8 @@ keymaps = {
 | `:KimchiContinue` | Continue the last session with `--continue` flag |
 | `:KimchiAttachFile` | Send current file (or explorer selection) as `@/path/to/file ` |
 | `:KimchiAttachSelection` | Send last visual selection as `@/path/to/file:32-43 ` |
+| `:KimchiSendDiagnostics` | Send current-buffer diagnostics to the kimchi prompt (`!` = workspace) |
+| `:KimchiPickDiagnostics` | Pick diagnostics from a searchable list, then send (`!` = workspace) |
 
 ## Usage
 
@@ -147,6 +161,78 @@ Terminal mode can't be engaged under `--headless`, so verify by hand:
    inserted literally with **no** popup.
 3. From neo-tree (or oil/netrw), press `<leader>kf` — expect the selected file
    attached literally with **no** popup (no regression of the explorer path).
+
+### Send diagnostics
+
+```
+<leader>kd   — send this file's diagnostics to the kimchi prompt
+<leader>kD   — send workspace-wide diagnostics
+<leader>kp   — pick diagnostics from a searchable list, then send
+```
+
+Both commands use `textDocument/diagnostic` for the current buffer and
+`workspace/diagnostic` for the workspace when a client supports these
+LSP 3.17 pull requests. Other clients use their own published Neovim
+LSP diagnostic namespace. This includes gopls. The commands do not use
+diagnostics from unrelated Neovim diagnostic namespaces.
+
+Pull requests return diagnostics reported by the server. Native fallback
+results use diagnostics that the server published to Neovim for buffers
+that the client serves. They may not include unopened files. Direct LSP request errors are
+reported. An unsupported pull request uses the native fallback without an
+error notification.
+
+Use the command without `!` for the current buffer. Use `!` for workspace
+scope. A real gopls integration check retrieved the actual server error:
+`undefined: kimchiMissingFunction`.
+
+The payload is pasted into the kimchi prompt as one multi-line bracketed
+paste — it is **not** submitted. Review it, add context if you want, then
+press Enter. Example payload:
+
+```
+Fix these diagnostics in @/Users/me/proj/lua/foo.lua:10-42 :
+
+1. line 10 [ERROR] (lua_ls): Undefined global `foo`
+2. line 42 [WARN] (lua_ls): Unused local `bar`
+```
+
+Each file gets one `@/abs/path:first-last` mention covering its diagnostic
+range, so kimchi can read the file directly. Only errors are sent by
+default — set `diagnostics.severity = "warn"` to include warnings. With more
+than `diagnostics.max_items` (default 50) diagnostics, the payload is
+truncated and says so.
+
+The picker (`:KimchiPickDiagnostics`, `<leader>kp`) lists diagnostics of all
+severities. It uses `vim.ui.select`, so your picker plugin (Telescope,
+fzf-lua, dressing.nvim, snacks) styles the list automatically.
+`vim.ui.select` is single-select: each pick is added to the selection and
+the list re-opens without the picked item. Press `Esc` to end the loop — the
+accumulated selection is pasted into the kimchi prompt. Cancelling with zero
+picks sends nothing. `!` requests workspace candidates.
+`:KimchiPickDiagnostics!` has no default keymap.
+
+#### Verifying diagnostics delivery (manual)
+
+Terminal mode can't be engaged under `--headless`, so verify by hand in a
+real session with a running LSP server:
+
+1. Open a file with at least one error, press `<leader>kd`. Expect the
+   multi-line payload pasted into the prompt as **one unsubmitted message** —
+   no early submit, no mangled lines — with the terminal focused and in
+   insert mode.
+2. In a file with no diagnostics, run `:KimchiSendDiagnostics`. Expect a
+   warn notify and **no** terminal spawn.
+3. Press `<leader>kD`. Each entry must have its file path and line number.
+   Native fallback results cover the diagnostics that Neovim published.
+4. Press `<leader>kp`. Pick one item; the list re-opens without it. Pick a
+   second item, then press `Esc`. Expect a payload with exactly those two
+   entries.
+5. Press `<leader>kp`, then `Esc` immediately. Expect an info notify and no
+   payload.
+6. Set `diagnostics = { max_items = 2 }`, run `:KimchiSendDiagnostics` in a
+   file with 3+ errors. Expect 2 entries plus the `(showing 2 of N …)` line,
+   and an info notify with the counts.
 
 ## Tips
 
@@ -226,14 +312,41 @@ To confirm `TermLeave` is the active signal:
 
 ### Quick automated checks
 
-These run headlessly and confirm the plugin loads and the fix is present in
-source (they do **not** exercise terminal mode):
+These run headlessly and confirm the plugin loads, the diagnostics feature
+works, and the fix is present in source (they do **not** exercise terminal
+mode):
 
 ```sh
-# Plugin loads without error (kimchi is a directory module, hence ?/init.lua):
+# Plugin loads without error (kimchi is a directory module, hence ?/init.lua).
+# Headless print() goes to stderr, hence the 2>&1 redirect:
 nvim --headless --clean \
   +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; require("kimchi").setup{}; print("LOAD_OK")' \
-  +qa | grep -q LOAD_OK
+  +qa 2>&1 | grep -q LOAD_OK
+
+# Diagnostics config validates (valid values merge, invalid severity asserts):
+nvim --headless --clean \
+  +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; local ok=require("kimchi.config").apply({diagnostics={severity="warn",max_items=10}}); assert(ok.diagnostics.severity=="warn","MERGE_FAIL"); assert(not pcall(require("kimchi.config").apply,{diagnostics={severity="fatal"}}),"ASSERT_FAIL"); print("DIAG_CONFIG_OK")' \
+  +qa 2>&1 | grep -q DIAG_CONFIG_OK
+
+# Diagnostics payload builder: severity filter, exact payload string, and
+# max_items truncation (the expected mention path is read from the buffer so
+# symlinked /tmp on macOS does not break the comparison):
+nvim --headless --clean \
+  +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; vim.cmd("new"); local b=vim.api.nvim_get_current_buf(); vim.api.nvim_buf_set_name(b,"/tmp/kimchi_test.lua"); local name=vim.api.nvim_buf_get_name(b); local client={id=1,name="lua_ls",supports_method=function() return true end,request=function(_,_,_,handler) handler(nil,{kind="full",items={{severity=1,source="lua_ls",message="Undefined global `foo`",range={start={line=9},["end"]={line=9}}},{severity=2,source="lua_ls",message="Unused local `bar`",range={start={line=41},["end"]={line=41}}},{severity=4,source="lua_ls",message="just a hint",range={start={line=60},["end"]={line=60}}}}}) return 1 end}; vim.lsp.get_clients=function() return {client} end; local d=require("kimchi.diagnostics"); d.request("buffer","warn",function(recs,errors) assert(#errors==0,"LSP_FAIL"); assert(#recs==2,"FILTER_FAIL"); local payload=d.build_payload(recs,{prompt="Fix these diagnostics",max_items=0}); local expected="Fix these diagnostics in @"..name..":10-42 :\n\n1. line 10 [ERROR] (lua_ls): Undefined global `foo`\n2. line 42 [WARN] (lua_ls): Unused local `bar`"; assert(payload==expected,"PAYLOAD_FAIL: "..payload); local p2,s2,t2=d.build_payload(recs,{prompt="Fix these diagnostics",max_items=1}); assert(s2==1 and t2==2,"TRUNC_COUNT_FAIL"); assert(p2:find("showing 1 of 2",1,true),"TRUNC_LINE_FAIL"); print("DIAG_PAYLOAD_OK") end)' \
+  +qa 2>&1 | grep -q DIAG_PAYLOAD_OK
+
+# Commands register with bang variants, the empty-diagnostics path does not
+# spawn the terminal, and setup() creates 8 normal-mode Kimchi keymaps
+# (5 existing + 3 new):
+nvim --headless --clean \
+  +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; require("kimchi").setup{}; local cmds=vim.api.nvim_get_commands({}); assert(cmds["KimchiSendDiagnostics"] and cmds["KimchiPickDiagnostics"],"CMD_FAIL"); vim.cmd("KimchiSendDiagnostics"); vim.cmd("KimchiSendDiagnostics!"); vim.cmd("KimchiPickDiagnostics!"); assert(not require("kimchi.terminal").is_running(),"SPAWN_FAIL"); local n=0; for _,m in ipairs(vim.api.nvim_get_keymap("n")) do if m.desc and m.desc:sub(1,7)=="Kimchi:" then n=n+1 end end; assert(n==8,"KEYMAP_FAIL: "..n); print("DIAG_WIRING_OK")' \
+  +qa 2>&1 | grep -q DIAG_WIRING_OK
+
+# Push-only LSP clients (for example gopls) use native LSP diagnostics.
+# Diagnostics from unrelated plugin namespaces must not appear:
+nvim --headless --clean \
+  +'lua package.path="./lua/?.lua;./lua/?/init.lua;"..package.path; local b=vim.api.nvim_get_current_buf(); local client={id=1,name="gopls",supports_method=function() return false end}; vim.lsp.get_clients=function() return {client} end; vim.lsp.get_client_by_id=function() return client end; local ns=vim.lsp.diagnostic.get_namespace(1,false); vim.diagnostic.set(ns,b,{{lnum=0,col=0,severity=1,source="gopls",message="real gopls error"}}); vim.diagnostic.set(vim.api.nvim_create_namespace("other-plugin"),b,{{lnum=2,col=0,severity=1,source="other",message="DO NOT SEND"}}); require("kimchi.diagnostics").request("buffer","error",function(records) assert(#records==1 and records[1].message=="real gopls error","NATIVE_LSP_FAIL: "..vim.inspect(records)); assert(records[1].source=="gopls","NATIVE_SOURCE_FAIL"); print("NATIVE_LSP_OK") end)' \
+  +qa 2>&1 | grep -q NATIVE_LSP_OK
 
 # TermLeave handling is present in source:
 grep -q TermLeave lua/kimchi/terminal.lua
